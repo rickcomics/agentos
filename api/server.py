@@ -1,19 +1,22 @@
-from fastapi import FastAPI, Request, HTTPException
+# api/server.py
+"""FastAPI-сервер AgentOS.
+
+Запуск:  uvicorn api.server:app --host 0.0.0.0 --port 8000
+"""
+
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-import time
-import os
-from system.config import load_env
+from fastapi.responses import JSONResponse
 
-app = FastAPI()
+from api.deps import check_auth, check_rate_limit
+from api.routes import agents, data, status
+from system import config
 
-env = load_env()
-API_KEY = env.get("API_KEY", "dev-key")
+app = FastAPI(title="AgentOS API", version="0.2")
 
-# Разрешённые домены (сайт-визитка)
-origins = [
-    "https://yourdomain.com",
-    "http://localhost:3000"
-]
+origins = [o.strip() for o in config.get(
+    "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:5500"
+).split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,26 +26,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Простая защита: API-ключ
-async def check_key(request: Request):
-    key = request.headers.get("Authorization", "").replace("Bearer ", "")
-    if key != API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid API key")
+common = [Depends(check_auth), Depends(check_rate_limit)]
+app.include_router(status.router, prefix="/status", dependencies=common)
+app.include_router(agents.router, prefix="/agents", dependencies=common)
+app.include_router(data.router, prefix="/data", dependencies=common)
 
-# Rate-limit (очень простой)
-last_call = 0
-def rate_limit():
-    global last_call
-    now = time.time()
-    if now - last_call < 0.5:
-        raise HTTPException(status_code=429, detail="Too many requests")
-    last_call = now
 
-# Подключаем маршруты
-from api.routes.status import router as status_router
-from api.routes.agents import router as agents_router
-from api.routes.data import router as data_router
-
-app.include_router(status_router, prefix="/status")
-app.include_router(agents_router, prefix="/agents")
-app.include_router(data_router, prefix="/data")
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Не протекаем внутренние детали наружу."""
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})

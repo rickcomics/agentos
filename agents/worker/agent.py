@@ -1,61 +1,45 @@
-import os
-import json
+# agents/worker/agent.py
+"""WorkerAgent — выполнение задач своего маршрута.
+
+Обработка: summary через LLM (если настроен), иначе детерминированная заглушка.
+Статус меняется на Done только если запись результата в Notion успешна.
+"""
+
+from agents.base import BaseAgent
+from system.llm import complete as llm_complete, is_configured as llm_ready
 from system.notion import get_routed_items, update_item_result
 
-class Agent:
-    def __init__(self):
-        base = os.path.dirname(__file__)
 
-        # Загружаем конфиг
-        with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+class Agent(BaseAgent):
+    name = "worker"
+    default_rhythm = 60
 
-        self.rhythm = cfg.get("rhythm", 60)
-        self.route_name = cfg.get("route_name", "worker_general")
+    def process(self, item) -> str:
+        if llm_ready():
+            answer = llm_complete(
+                prompt=f"Сформулируй краткий результат по письму.\n\n"
+                       f"Тема: {item.get('subject', '')}\nТекст: {item.get('body', '')}",
+                system="Ты — рабочий агент автономной компании. Ответь коротко и по делу.",
+            )
+            if answer:
+                return answer[:2000]
+        return f"Задача UID={item['uid']} обработана."
 
-        # Загружаем состояние
-        self.state_path = os.path.join(base, "state.json")
-        if os.path.exists(self.state_path):
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                self.state = json.load(f)
-        else:
-            self.state = {"last_timestamp": 0}
-
-    def save_state(self):
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=4)
-
-    def process(self, item):
-        """
-        Здесь выполняется работа.
-        Пока — заглушка.
-        """
-        print(f"[Worker] Выполняю задачу UID={item['uid']}")
-
-        # Здесь будет логика обработки
-        result = f"Задача UID={item['uid']} обработана."
-
-        return result
-
-    def run(self):
-        print(f"[Worker] Проверяю задачи для маршрута '{self.route_name}'...")
-
-        items = get_routed_items(self.route_name)
-
+    def tick(self):
+        route_name = self.config.get("route_name", "worker_general")
+        items = get_routed_items(route_name)
         if not items:
-            print("[Worker] Нет задач для обработки.")
+            self.log.debug("Нет задач для маршрута '%s'.", route_name)
             return
 
-        print(f"[Worker] Найдено задач: {len(items)}")
+        self.log.info("Найдено задач (%s): %s", route_name, len(items))
 
         for item in items:
             result = self.process(item)
-
-            update_item_result(
-                item_id=item["id"],
-                result=result,
-                status="Done"
-            )
+            updated = update_item_result(item_id=item["id"], result=result, status="Done")
+            if updated is None:
+                self.log.error("Не удалось сохранить результат для UID=%s", item["uid"])
+                continue
+            self.log.info("UID=%s выполнен", item["uid"])
 
         self.save_state()
-        print("[Worker] Обработка завершена.")

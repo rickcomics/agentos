@@ -1,65 +1,52 @@
-import os
-import json
+# agents/responder/agent.py
+"""ResponderAgent — ответы клиентам на выполненные задачи."""
+
+from agents.base import BaseAgent
 from system.notion import get_done_items, update_reply_status
 from system.smtp import send_email
 
-class Agent:
-    def __init__(self):
-        base = os.path.dirname(__file__)
 
-        # Загружаем конфиг
-        with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+class Agent(BaseAgent):
+    name = "responder"
+    default_rhythm = 120
 
-        self.rhythm = cfg.get("rhythm", 120)
-        self.reply_template = cfg.get("reply_template", "")
-        self.from_email = cfg.get("from_email", "")
+    def build_reply(self, item) -> str:
+        template = self.config.get("reply_template", "{body}")
+        try:
+            return template.format(subject=item.get("subject", ""), body=item.get("body", ""))
+        except (KeyError, IndexError):
+            return template
 
-        # Загружаем состояние
-        self.state_path = os.path.join(base, "state.json")
-        if os.path.exists(self.state_path):
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                self.state = json.load(f)
-        else:
-            self.state = {"last_timestamp": 0}
-
-    def save_state(self):
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=4)
-
-    def build_reply(self, item):
-        return self.reply_template.format(
-            subject=item.get("subject", ""),
-            body=item.get("body", "")
-        )
-
-    def run(self):
-        print("[Responder] Проверяю задачи со статусом 'Done'...")
-
+    def tick(self):
         items = get_done_items()
-
         if not items:
-            print("[Responder] Нет задач для ответа.")
+            self.log.debug("Нет задач для ответа.")
             return
 
-        print(f"[Responder] Найдено задач: {len(items)}")
+        self.log.info("Найдено задач: %s", len(items))
+        from_email = self.config.get("from_email", "")
 
         for item in items:
+            if not item.get("sender"):
+                self.log.warning("UID=%s: пустой отправитель, пропуск", item["uid"])
+                continue
+
             reply_text = self.build_reply(item)
-
-            print(f"[Responder] Отправляю ответ для UID={item['uid']}")
-
-            send_email(
+            sent = send_email(
                 to=item["sender"],
-                subject=f"Re: {item['subject']}",
+                subject=f"Re: {item.get('subject', '')}",
                 body=reply_text,
-                from_email=self.from_email
+                from_email=from_email,
             )
+            if not sent:
+                # оставляем статус Done — попробуем ответить в следующем такте
+                self.log.error("UID=%s: письмо не отправлено, повтор позже", item["uid"])
+                continue
 
-            update_reply_status(
-                item_id=item["id"],
-                status="Replied"
-            )
+            updated = update_reply_status(item["id"], "Replied", reply_text=reply_text)
+            if updated is None:
+                self.log.error("UID=%s: ответ отправлен, но Notion не обновился", item["uid"])
+            else:
+                self.log.info("Ответ отправлен для UID=%s", item["uid"])
 
         self.save_state()
-        print("[Responder] Ответы отправлены.")
