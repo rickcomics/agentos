@@ -107,7 +107,7 @@ LLM — локальная модель + fallback
 Config — загрузка .env
 
 🌐 API
-Лёгкий FastAPI‑каркас:
+FastAPI‑сервер:
 
 /status — статус системы
 
@@ -119,13 +119,16 @@ Config — загрузка .env
 
 /data/routed/{route} — задачи по маршруту
 
+/data/submit — приём заявки с сайта-визитки (создаёт задачу в обход IMAP)
+
 Защита:
 
-API‑ключ
-CORS
-rate‑limit
+API‑ключ (Bearer)
+CORS (белый список origin'ов из CORS_ORIGINS)
+rate‑limit (скользящее окно на IP, RATE_LIMIT_SECONDS)
+обработка ошибок без утечки внутренних деталей
 
-🖥 Сайт‑визитка
+🖥 Сайт-визитка
 Статический сайт:
 
 index.html
@@ -135,8 +138,13 @@ script.js
 Функции:
 
 - показывает статус системы
-- отправляет заявки
-- подключается к API
+- отправляет заявки через /data/submit с клиентской валидацией email
+- API_URL / API_KEY задаются через data-атрибуты <body> (не хранятся в коде репозитория)
+
+🧪 Тесты
+
+pip install -r requirements.txt
+pytest tests/ -q
 
 ⚙️ Установка
 

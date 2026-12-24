@@ -1,12 +1,19 @@
-from fastapi import APIRouter, Request
-from system.config import load_env
+# api/routes/status.py
+from fastapi import APIRouter, Depends
 
-router = APIRouter()
+from api.deps import check_auth
+from api.state.registry import read_status
+
+router = APIRouter(dependencies=[Depends(check_auth)])
+
 
 @router.get("/")
-async def system_status(request: Request):
+async def system_status():
+    state = read_status()
+    agents = state.get("agents", {})
     return {
-        "system": "running",
-        "agents": "active",
-        "version": "0.1"
+        "system": "running" if state.get("running") else "stopped",
+        "agents": {name: info.get("status", "unknown") for name, info in agents.items()},
+        "uptime_seconds": state.get("uptime_seconds", 0),
+        "version": "0.2",
     }

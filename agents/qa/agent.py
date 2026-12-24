@@ -1,82 +1,59 @@
-import os
-import json
+# agents/qa/agent.py
+"""QAAgent — проверки целостности данных и отчёт в QA-базу."""
+
 from datetime import datetime, timezone
-from system.notion import (
-    get_all_items,
-    write_qa_report
-)
-from system.config import load_env
+
+from agents.base import BaseAgent
+from system import config
+from system.notion import get_all_items, write_qa_report
 
 
+class Agent(BaseAgent):
+    name = "qa"
+    default_rhythm = 600
 
-class Agent:
-    def __init__(self):
-        base = os.path.dirname(__file__)
+    @staticmethod
+    def default_state():
+        return {"last_check": 0}
 
-        # Загружаем конфиг
-        with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-
-        env = load_env()
-        self.rhythm = cfg.get("rhythm", 600)
-        #self.qa_db = cfg.get("qa_database", "QA_DB")
-        self.qa_db = env["QA_DB"]
-        self.checks = cfg.get("checks", {})
-
-        # Загружаем состояние
-        self.state_path = os.path.join(base, "state.json")
-        if os.path.exists(self.state_path):
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                self.state = json.load(f)
-        else:
-            self.state = {"last_check": 0}
-
-    def save_state(self):
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=4)
-
-    def run(self):
-        print("[QA] Запускаю проверку качества...")
-
-        items = get_all_items()
-
+    def check(self, items) -> list:
+        checks = self.config.get("checks", {})
         issues = []
 
         for item in items:
             uid = item.get("uid")
             status = item.get("status")
-            category = item.get("category")
-            route = item.get("route")
-            result = item.get("result")
-            reply = item.get("reply")
 
-            # Проверка маршрута
-            if self.checks.get("missing_route") and not route:
+            if checks.get("missing_route") and status in ("Routed", "Done", "Replied") and not item.get("route"):
                 issues.append(f"UID={uid}: отсутствует Route")
-
-            # Проверка категории
-            if self.checks.get("missing_category") and not category:
+            if checks.get("missing_category") and status in ("Routed", "Done", "Replied") and not item.get("category"):
                 issues.append(f"UID={uid}: отсутствует Category")
-
-            # Проверка результата
-            if self.checks.get("empty_result") and status == "Done" and not result:
+            if checks.get("empty_result") and status == "Done" and not item.get("result"):
                 issues.append(f"UID={uid}: статус Done, но Result пустой")
+            if checks.get("reply_missing") and status == "Replied" and not item.get("reply"):
+                issues.append(f"UID={uid}: статус Replied, но письмо ответа не зафиксировано")
 
-            # Проверка ответа
-            if self.checks.get("reply_missing") and status == "Replied" and not reply:
-                issues.append(f"UID={uid}: статус Replied, но письмо не зафиксировано")
+        return issues
+
+    def tick(self):
+        items = get_all_items()
+        issues = self.check(items)
 
         report = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "issues": issues,
-            "issues_count": len(issues)
+            "issues_count": len(issues),
         }
+        self.log.info("Проверено %s задач, проблем: %s", len(items), len(issues))
 
-        print(f"[QA] Найдено проблем: {len(issues)}")
-
-        write_qa_report(self.qa_db, report)
+        qa_db = config.get("QA_DB")
+        if not qa_db:
+            self.log.warning("QA_DB не задан — отчёт не записан.")
+        else:
+            written = write_qa_report(qa_db, report)
+            if written is None:
+                self.log.error("Не удалось записать QA-отчёт.")
+                return
 
         self.state["last_check"] = report["timestamp"]
         self.save_state()
-
-        print("[QA] Отчёт создан.")

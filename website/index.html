@@ -6,7 +6,7 @@
     <link rel="stylesheet" href="style.css">
 </head>
 
-<body>
+<body data-api-url="http://127.0.0.1:8000" data-api-key="">
 
 <header>
     <h1>AgentOS</h1>
@@ -34,7 +34,7 @@
     <h2>Оставить заявку</h2>
     <input id="email" type="email" placeholder="Ваш email">
     <textarea id="message" placeholder="Сообщение"></textarea>
-    <button onclick="sendRequest()">Отправить</button>
+    <button id="send-btn" type="button">Отправить</button>
     <div id="response"></div>
 </section>
 
