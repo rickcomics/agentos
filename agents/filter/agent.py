@@ -1,66 +1,76 @@
-import os
-import json
+# agents/filter/agent.py
+"""FilterAgent — классификация входящих задач и маршрутизация.
+
+Сначала эвристика по ключевым словам из config.json; если ничего не найдено
+и настроен LLM — пробуем классифицировать через него; иначе 'other'.
+"""
+
+from agents.base import BaseAgent
+from system.llm import complete as llm_complete, is_configured as llm_ready
 from system.notion import get_new_items, update_item
 
-class Agent:
-    def __init__(self):
-        base = os.path.dirname(__file__)
+VALID_STATUSES_HINT = ("finance", "tech", "personal", "other")
 
-        # Загружаем конфиг
-        with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as f:
-            cfg = json.load(f)
 
-        self.rhythm = cfg.get("rhythm", 30)
-        self.routes = cfg.get("routes", {})
-        self.keywords = cfg.get("keywords", {})
+class Agent(BaseAgent):
+    name = "filter"
+    default_rhythm = 30
 
-        # Загружаем состояние
-        self.state_path = os.path.join(base, "state.json")
-        if os.path.exists(self.state_path):
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                self.state = json.load(f)
-        else:
-            self.state = {"last_timestamp": 0}
+    def classify(self, text: str) -> str:
+        lowered = text.lower()
+        for category, words in self.config.get("keywords", {}).items():
+            if any(w.lower() in lowered for w in words):
+                return category
+        return ""
 
-    def save_state(self):
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=4)
+    def classify_with_llm(self, text: str) -> str:
+        categories = list(self.config.get("routes", {}).keys()) or list(VALID_STATUSES_HINT)
+        answer = llm_complete(
+            prompt=f"Определи категорию письма. Категории: {', '.join(categories)}. "
+                   f"Ответь одним словом.\n\n{text[:1500]}",
+            system="Ты — классификатор входящей корреспонденции.",
+        )
+        if answer:
+            candidate = answer.strip().lower()
+            if candidate in categories:
+                return candidate
+        return ""
 
-    def classify(self, text):
-        text = text.lower()
-
-        for category, words in self.keywords.items():
-            for w in words:
-                if w.lower() in text:
-                    return category
-
-        return "other"
-
-    def run(self):
-        print("[Filter] Проверяю новые записи...")
-
+    def tick(self):
         items = get_new_items()
-
         if not items:
-            print("[Filter] Новых задач нет.")
+            self.log.debug("Новых задач нет.")
             return
 
-        print(f"[Filter] Найдено новых задач: {len(items)}")
+        self.log.info("Найдено новых задач: %s", len(items))
+        routes = self.config.get("routes", {})
 
         for item in items:
             text = f"{item.get('subject', '')} {item.get('body', '')}"
 
             category = self.classify(text)
-            route = self.routes.get(category, "worker_general")
+            if not category and llm_ready():
+                category = self.classify_with_llm(text)
+            if not category:
+                category = "other"
 
-            print(f"[Filter] → UID={item['uid']} → {category} → {route}")
+            route = routes.get(category, "worker_general")
+            result = update_item(item_id=item["id"], category=category, route=route, status="Routed")
 
-            update_item(
-                item_id=item["id"],
-                category=category,
-                route=route,
-                status="Routed"
-            )
+            if result is None:
+                self.log.error("Не удалось маршрут-обновить UID=%s", item["uid"])
+                continue
 
+            self.log.info("UID=%s → %s → %s", item["uid"], category, route)
+
+        self.state["last_timestamp"] = self._now()
         self.save_state()
-        print("[Filter] Обработка завершена.")
+
+    @staticmethod
+    def _now() -> str:
+        return datetime_now()
+
+
+def datetime_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).isoformat()

@@ -1,491 +1,238 @@
 # system/notion.py
+"""Мост к Notion API.
+
+Все запросы идут через один helper с таймаутом и понятными ошибками.
+Чтение свойств — безопасное (пустые поля не роняют агент).
+Поддержана пагинация (Notion отдаёт максимум 100 страниц за запрос).
+"""
 
 import requests
-from system.config import load_env
+
+from system import config
+from system.logger import get_logger
+
+log = get_logger("notion")
 
 NOTION_VERSION = "2022-06-28"
+BASE_URL = "https://api.notion.com/v1"
+TIMEOUT = 30
 
-def get_new_items():
-    env = load_env()
 
-    url = f"https://api.notion.com/v1/databases/{env['NOTION_DATABASE']}/query"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
+def _headers() -> dict:
+    return {
+        "Authorization": f"Bearer {config.require('NOTION_TOKEN')}",
         "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
+        "Notion-Version": NOTION_VERSION,
     }
 
-    payload = {
-        "filter": {
-            "property": "Processing status",
-            "select": {"equals": "New"}
-        }
+
+def _request(method: str, path: str, **kwargs):
+    """Единая точка выхода в Notion. Возвращает dict|list|None."""
+    try:
+        resp = requests.request(
+            method, f"{BASE_URL}{path}", headers=_headers(), timeout=TIMEOUT, **kwargs
+        )
+    except requests.RequestException as e:
+        log.error("Notion: сетевая ошибка %s %s: %s", method, path, e)
+        return None
+
+    if resp.status_code == 429:
+        log.warning("Notion: rate limit, retry через %s сек", resp.headers.get("Retry-After", "?"))
+
+    if resp.status_code != 200:
+        log.error("Notion: %s %s → %s: %s", method, path, resp.status_code, resp.text[:500])
+        return None
+
+    try:
+        return resp.json()
+    except ValueError:
+        log.error("Notion: не-JSON ответ на %s %s", method, path)
+        return None
+
+
+# ---------- Безопасное чтение свойств ----------
+
+def _text(prop) -> str:
+    """rich_text / title → строка."""
+    if not prop:
+        return ""
+    arr = prop.get("rich_text") or prop.get("title") or []
+    if not arr:
+        return ""
+    return arr[0].get("plain_text") or arr[0].get("text", {}).get("content", "")
+
+
+def _select(prop) -> str:
+    if not prop:
+        return ""
+    sel = prop.get("select") or {}
+    return sel.get("name", "") if sel else ""
+
+
+def _checkbox(prop) -> bool:
+    return bool(prop and prop.get("checkbox"))
+
+
+def _parse_item(page: dict) -> dict:
+    props = page.get("properties", {})
+    return {
+        "id": page.get("id"),
+        "uid": _text(props.get("Email ID")),
+        "sender": _text(props.get("Sender")),
+        "subject": _text(props.get("Subject of the letter")),
+        "body": _text(props.get("Summary")),
+        "status": _select(props.get("Processing status")),
+        "category": _select(props.get("Category")),
+        "route": _text(props.get("Route")),
+        "result": _text(props.get("Result")),
+        "reply": _text(props.get("Reply")),
+        "integrated": _checkbox(props.get("Integrated")),
     }
 
-    response = requests.post(url, headers=headers, json=payload)
 
-    if response.status_code != 200:
-        print("[Notion] Ошибка при получении новых задач:", response.text)
-        return []
+def _query_database(payload: dict) -> list:
+    """Запрос к основной базе с пагинацией. Возвращает список элементов."""
+    db = config.require("NOTION_DATABASE")
+    pages = []
+    cursor = None
+    while True:
+        if cursor:
+            payload = {**payload, "start_cursor": cursor}
+        data = _request("POST", f"/databases/{db}/query", json=payload)
+        if data is None:
+            break
+        pages.extend(data.get("results", []))
+        if not data.get("has_more"):
+            break
+        cursor = data.get("next_cursor")
+    return [_parse_item(p) for p in pages]
 
-    results = response.json().get("results", [])
-    items = []
 
-    for r in results:
-        props = r["properties"]
+def _by_status_filter(status: str) -> dict:
+    return {"filter": {"property": "Processing status", "select": {"equals": status}}}
 
-        items.append({
-            "id": r["id"],
-            "uid": props["Email ID"]["title"][0]["text"]["content"],
-            "sender": props["Sender"]["rich_text"][0]["text"]["content"] if props["Sender"]["rich_text"] else "",
-            "subject": props["Subject of the letter"]["rich_text"][0]["text"]["content"] if props["Subject of the letter"]["rich_text"] else "",
-            "body": props["Summary"]["rich_text"][0]["text"]["content"] if props["Summary"]["rich_text"] else ""
-        })
 
-    return items
+# ---------- Публичный API ----------
 
-def update_item(item_id, category, route, status):
-    env = load_env()
+def get_items_by_status(status: str) -> list:
+    return _query_database(_by_status_filter(status))
 
-    url = f"https://api.notion.com/v1/pages/{item_id}"
 
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
+def get_new_items() -> list:
+    return get_items_by_status("New")
 
-    payload = {
-        "properties": {
-            "Category": {
-                "select": {"name": category}
-            },
-            "Route": {
-                "rich_text": [{"text": {"content": route}}]
-            },
-            "Processing status": {
-                "select": {"name": status}
-            }
-        }
-    }
 
-    response = requests.patch(url, headers=headers, json=payload)
+def get_done_items() -> list:
+    return get_items_by_status("Done")
 
-    if response.status_code != 200:
-        print("[Notion] Ошибка обновления записи:", response.text)
 
-    return response.json()
-
-def get_routed_items(route_name):
-    env = load_env()
-
-    url = f"https://api.notion.com/v1/databases/{env['NOTION_DATABASE']}/query"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
+def get_routed_items(route_name: str) -> list:
+    return _query_database({
         "filter": {
             "and": [
                 {"property": "Processing status", "select": {"equals": "Routed"}},
-                {"property": "Route", "rich_text": {"equals": route_name}}
+                {"property": "Route", "rich_text": {"equals": route_name}},
             ]
         }
-    }
-
-    response = requests.post(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка при получении задач:", response.text)
-        return []
-
-    results = response.json().get("results", [])
-    items = []
-
-    for r in results:
-        props = r["properties"]
-
-        items.append({
-            "id": r["id"],
-            "uid": props["Email ID"]["title"][0]["text"]["content"],
-            "subject": props["Subject of the letter"]["rich_text"][0]["text"]["content"] if props["Subject of the letter"]["rich_text"] else "",
-            "body": props["Summary"]["rich_text"][0]["text"]["content"] if props["Summary"]["rich_text"] else ""
-        })
-
-    return items
-
-def update_item_result(item_id, result, status):
-    env = load_env()
-
-    url = f"https://api.notion.com/v1/pages/{item_id}"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
-        "properties": {
-            "Result": {
-                "rich_text": [{"text": {"content": result}}]
-            },
-            "Processing status": {
-                "select": {"name": status}
-            }
-        }
-    }
-
-    response = requests.patch(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка обновления результата:", response.text)
-
-    return response.json()
-
-def get_done_items():
-    env = load_env()
-
-    url = f"https://api.notion.com/v1/databases/{env['NOTION_DATABASE']}/query"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
-        "filter": {
-            "property": "Processing status",
-            "select": {"equals": "Done"}
-        }
-    }
-
-    response = requests.post(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка при получении Done-задач:", response.text)
-        return []
-
-    results = response.json().get("results", [])
-    items = []
-
-    for r in results:
-        props = r["properties"]
-
-        items.append({
-            "id": r["id"],
-            "uid": props["Email ID"]["title"][0]["text"]["content"],
-            "sender": props["Sender"]["rich_text"][0]["text"]["content"] if props["Sender"]["rich_text"] else "",
-            "subject": props["Subject of the letter"]["rich_text"][0]["text"]["content"] if props["Subject of the letter"]["rich_text"] else "",
-            "body": props["Summary"]["rich_text"][0]["text"]["content"] if props["Summary"]["rich_text"] else ""
-        })
-
-    return items
-
-def update_reply_status(item_id, status):
-    env = load_env()
-
-    url = f"https://api.notion.com/v1/pages/{item_id}"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
-        "properties": {
-            "Processing status": {
-                "select": {"name": status}
-            }
-        }
-    }
-
-    response = requests.patch(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка обновления статуса ответа:", response.text)
-
-    return response.json()
-
-def get_items_by_status(status):
-    env = load_env()
-
-    url = f"https://api.notion.com/v1/databases/{env['NOTION_DATABASE']}/query"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
-        "filter": {
-            "property": "Processing status",
-            "select": {"equals": status}
-        }
-    }
-
-    response = requests.post(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка при получении задач:", response.text)
-        return []
-
-    results = response.json().get("results", [])
-    items = []
-
-    for r in results:
-        props = r["properties"]
-
-        items.append({
-        "id": r["id"],
-        "uid": props["Email ID"]["title"][0]["text"]["content"],
-        "sender": props["Sender"]["rich_text"][0]["text"]["content"] if props["Sender"]["rich_text"] else "",
-        "subject": props["Subject of the letter"]["rich_text"][0]["text"]["content"] if props["Subject of the letter"]["rich_text"] else "",
-        "body": props["Summary"]["rich_text"][0]["text"]["content"] if props["Summary"]["rich_text"] else "",
-        "status": props["Processing status"]["select"]["name"] if props["Processing status"]["select"] else "",
-        "result": props["Result"]["rich_text"][0]["text"]["content"] if props.get("Result") and props["Result"]["rich_text"] else ""
     })
 
-    return items
 
-def archive_item(item_id, new_status, archived_at):
-    env = load_env()
+def get_all_items() -> list:
+    return _query_database({"page_size": 100})
 
-    url = f"https://api.notion.com/v1/pages/{item_id}"
 
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
+def count_items_by_status(status: str) -> int:
+    return len(get_items_by_status(status))
+
+
+def _update_page(item_id: str, properties: dict):
+    return _request("PATCH", f"/pages/{item_id}", json={"properties": properties})
+
+
+def update_item(item_id: str, category: str, route: str, status: str):
+    return _update_page(item_id, {
+        "Category": {"select": {"name": category}},
+        "Route": {"rich_text": [{"text": {"content": route}}]},
+        "Processing status": {"select": {"name": status}},
+    })
+
+
+def update_item_result(item_id: str, result: str, status: str):
+    return _update_page(item_id, {
+        "Result": {"rich_text": [{"text": {"content": result[:2000]}}]},
+        "Processing status": {"select": {"name": status}},
+    })
+
+
+def update_reply_status(item_id: str, status: str, reply_text: str = ""):
+    props = {"Processing status": {"select": {"name": status}}}
+    if reply_text:
+        props["Reply"] = {"rich_text": [{"text": {"content": reply_text[:2000]}}]}
+    return _update_page(item_id, props)
+
+
+def archive_item(item_id: str, new_status: str, archived_at: str):
+    return _update_page(item_id, {
+        "Processing status": {"select": {"name": new_status}},
+        "Archived at": {"date": {"start": archived_at}},
+    })
+
+
+def mark_integrated(item_id: str):
+    return _update_page(item_id, {"Integrated": {"checkbox": True}})
+
+
+def create_item(data: dict):
+    def rt(value):
+        return [{"text": {"content": str(value or "")[:2000]}}]
 
     payload = {
+        "parent": {"database_id": config.require("NOTION_DATABASE")},
         "properties": {
-            "Processing status": {
-                "select": {"name": new_status}
-            },
-            "Archived at": {
-                "date": {"start": archived_at}
-            }
-        }
+            "Email ID": {"title": rt(data["uid"])},
+            "Sender": {"rich_text": rt(data.get("sender"))},
+            "Subject of the letter": {"rich_text": rt(data.get("subject"))},
+            "Summary": {"rich_text": rt(data.get("body"))},
+            "Time of receipt": {"date": {"start": data["received_at"]}},
+            "Processing status": {"select": {"name": "New"}},
+        },
     }
+    return _request("POST", "/pages", json=payload)
 
-    response = requests.patch(url, headers=headers, json=payload)
 
-    if response.status_code != 200:
-        print("[Notion] Ошибка архивации:", response.text)
+def write_report(database_id: str, title: str, number_fields: dict = None, text: str = ""):
+    """Универсальная запись отчёта (аналитика/QA) в указанную базу."""
+    if not database_id:
+        log.warning("Notion: база для отчётов не настроена, пропуск записи")
+        return None
 
-    return response.json()
+    properties = {"Timestamp": {"title": [{"text": {"content": title}}]}}
+    for name, value in (number_fields or {}).items():
+        properties[name] = {"number": value}
+    if text:
+        properties["Issues"] = {"rich_text": [{"text": {"content": text[:2000]}}]}
 
-def count_items_by_status(status):
-    env = load_env()
+    return _request("POST", "/pages", json={"parent": {"database_id": database_id}, "properties": properties})
 
-    url = f"https://api.notion.com/v1/databases/{env['NOTION_DATABASE']}/query"
 
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
+def write_analytics_report(database_id: str, report: dict):
+    return write_report(
+        database_id,
+        title=report["timestamp"],
+        number_fields=dict(report.get("metrics", {})),
+    )
 
-    payload = {
-        "filter": {
-            "property": "Processing status",
-            "select": {"equals": status}
-        }
-    }
 
-    response = requests.post(url, headers=headers, json=payload)
+def write_qa_report(database_id: str, report: dict):
+    issues_text = "\n".join(report["issues"][:50]) if report["issues"] else "Нет проблем"
+    return write_report(
+        database_id,
+        title=report["timestamp"],
+        number_fields={"Issues count": report["issues_count"]},
+        text=issues_text,
+    )
 
-    if response.status_code != 200:
-        print("[Notion] Ошибка при подсчёте:", response.text)
-        return 0
 
-    return len(response.json().get("results", []))
-
-def get_processing_times():
-    # Здесь можно сделать расширенную аналитику:
-    # - время от New → Routed
-    # - время от Routed → Done
-    # - время от Done → Replied
-    # - время от Replied → Archived
-
-    # Пока — заглушка
-    return {
-        "avg_processing_time": "N/A",
-        "avg_reply_time": "N/A"
-    }
-
-def write_analytics_report(database_id, report):
-    env = load_env()
-
-    url = "https://api.notion.com/v1/pages"
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
-        "parent": {"database_id": database_id},
-        "properties": {
-            "Timestamp": {
-                "title": [{"text": {"content": report["timestamp"]}}]
-            },
-            "New": {"number": report["metrics"].get("New", 0)},
-            "Routed": {"number": report["metrics"].get("Routed", 0)},
-            "Done": {"number": report["metrics"].get("Done", 0)},
-            "Replied": {"number": report["metrics"].get("Replied", 0)},
-            "Archived": {"number": report["metrics"].get("Archived", 0)}
-        }
-    }
-
-    response = requests.post(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка записи отчёта:", response.text)
-
-    return response.json()
-
-def get_all_items():
-    env = load_env()
-
-    url = f"https://api.notion.com/v1/databases/{env['NOTION_DATABASE']}/query"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {"page_size": 100}
-
-    response = requests.post(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка при получении всех задач:", response.text)
-        return []
-
-    results = response.json().get("results", [])
-    items = []
-
-    for r in results:
-        props = r["properties"]
-
-        items.append({
-            "id": r["id"],
-            "uid": props["Email ID"]["title"][0]["text"]["content"],
-            "status": props["Processing status"]["select"]["name"] if props["Processing status"]["select"] else "",
-            "category": props["Category"]["select"]["name"] if props["Category"]["select"] else "",
-            "route": props["Route"]["rich_text"][0]["text"]["content"] if props["Route"]["rich_text"] else "",
-            "result": props["Result"]["rich_text"][0]["text"]["content"] if props["Result"]["rich_text"] else "",
-            "reply": props["Reply"]["rich_text"][0]["text"]["content"] if props.get("Reply") and props["Reply"]["rich_text"] else ""
-        })
-
-    return items
-
-def write_qa_report(database_id, report):
-    env = load_env()
-
-    url = "https://api.notion.com/v1/pages"
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    issues_text = "\n".join(report["issues"]) if report["issues"] else "Нет проблем"
-
-    payload = {
-        "parent": {"database_id": database_id},
-        "properties": {
-            "Timestamp": {
-                "title": [{"text": {"content": report["timestamp"]}}]
-            },
-            "Issues count": {"number": report["issues_count"]},
-            "Issues": {
-                "rich_text": [{"text": {"content": issues_text}}]
-            }
-        }
-    }
-
-    response = requests.post(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка записи QA отчёта:", response.text)
-
-    return response.json()
-
-def mark_integrated(item_id):
-    env = load_env()
-
-    url = f"https://api.notion.com/v1/pages/{item_id}"
-
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
-        "properties": {
-            "Integrated": {
-                "checkbox": True
-            }
-        }
-    }
-
-    response = requests.patch(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка отметки интеграции:", response.text)
-
-    return response.json()
-
-def create_item(data):
-    env = load_env()
-
-    url = "https://api.notion.com/v1/pages"
-    headers = {
-        "Authorization": f"Bearer {env['NOTION_TOKEN']}",
-        "Content-Type": "application/json",
-        "Notion-Version": NOTION_VERSION
-    }
-
-    payload = {
-        "parent": {"database_id": env["NOTION_DATABASE"]},
-        "properties": {
-            "Email ID": {
-                "title": [{"text": {"content": str(data["uid"])}}]
-            },
-            "Sender": {
-                "rich_text": [{"text": {"content": data["sender"] or ""}}]
-            },
-            "Subject of the letter": {
-                "rich_text": [{"text": {"content": data["subject"] or ""}}]
-            },
-            "Summary": {
-                "rich_text": [{"text": {"content": data["body"] or ""}}]
-            },
-            "Time of receipt": {
-                "date": {"start": data["received_at"]}
-            },
-            "Processing status": {
-                "select": {"name": "New"}
-            }
-        }
-    }
-
-    response = requests.post(url, headers=headers, json=payload)
-
-    if response.status_code != 200:
-        print("[Notion] Ошибка создания записи:", response.text)
-
-    return response.json()
+def get_processing_times() -> dict:
+    """Заглушка под расширенную аналитику (New→Routed→Done→Replied→Archived)."""
+    return {"avg_processing_time": "N/A", "avg_reply_time": "N/A"}

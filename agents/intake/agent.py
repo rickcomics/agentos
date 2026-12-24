@@ -1,69 +1,48 @@
-import os
-import json
-from system.imap import fetch_messages
+# agents/intake/agent.py
+"""IntakeAgent — приём писем из IMAP и создание задач в Notion."""
+
 from datetime import datetime, timezone
+
+from agents.base import BaseAgent
+from system.imap import fetch_messages
 from system.notion import create_item
 
 
-class Agent:
-    def __init__(self):
-        base = os.path.dirname(__file__)
+class Agent(BaseAgent):
+    name = "intake"
+    default_rhythm = 10
 
-        # Загружаем конфиг
-        with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as f:
-            cfg = json.load(f)
+    @staticmethod
+    def default_state():
+        return {"last_uid": 0}
 
-        self.rhythm = cfg.get("rhythm", 10)
-        self.mailbox = cfg.get("mailbox", "INBOX")
-        self.batch_size = cfg.get("batch_size", 5)
+    def tick(self):
+        last_uid = int(self.state.get("last_uid", 0))
+        mailbox = self.config.get("mailbox", "INBOX")
+        batch_size = int(self.config.get("batch_size", 5))
 
-        # Загружаем состояние
-        state_path = os.path.join(base, "state.json")
-        self.state_path = state_path
-
-        if os.path.exists(state_path):
-            with open(state_path, "r", encoding="utf-8") as f:
-                self.state = json.load(f)
-        else:
-            self.state = {"last_uid": 0}
-
-    def save_state(self):
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=4)
-
-    def run(self):
-        print("[Intake] Проверяю почту...")
-
-        last_uid = self.state.get("last_uid", 0)
-
-        messages = fetch_messages(
-            mailbox=self.mailbox,
-            since_uid=last_uid,
-            limit=self.batch_size
-        )
-
+        messages = fetch_messages(mailbox=mailbox, since_uid=last_uid, limit=batch_size)
         if not messages:
-            print("[Intake] Новых писем нет.")
+            self.log.debug("Новых писем нет.")
             return
 
-        print(f"[Intake] Найдено новых писем: {len(messages)}")
+        self.log.info("Найдено новых писем: %s", len(messages))
 
         for uid, msg in messages:
-            print(f"[Intake] Обрабатываю письмо UID={uid}")
-
             data = {
-                "sender": msg.get("from"),
-                "subject": msg.get("subject"),
+                "uid": uid,
+                "sender": msg.get("from", ""),
+                "subject": msg.get("subject", ""),
                 "body": (msg.get("body") or "")[:2000],
                 "received_at": datetime.now(timezone.utc).isoformat(),
-                "uid": uid
             }
 
-            create_item(data)
+            created = create_item(data)
+            if created is None:
+                # не двигаем last_uid — письмо будет повторно обработано в следующем такте
+                self.log.error("Не удалось создать задачу для UID=%s, останов batches", uid)
+                break
 
-            # Обновляем состояние
             self.state["last_uid"] = uid
             self.save_state()
-
-        print("[Intake] Обработка завершена.")
-
+            self.log.info("Создана задача для письма UID=%s", uid)

@@ -1,51 +1,37 @@
-import os
-import json
+# agents/archivist/agent.py
+"""ArchivistAgent — архивация отвеченных задач."""
+
 from datetime import datetime, timezone
-from system.notion import get_items_by_status, archive_item
 
-class Agent:
-    def __init__(self):
-        base = os.path.dirname(__file__)
+from agents.base import BaseAgent
+from system.notion import archive_item, get_items_by_status
 
-        # Загружаем конфиг
-        with open(os.path.join(base, "config.json"), "r", encoding="utf-8") as f:
-            cfg = json.load(f)
 
-        self.rhythm = cfg.get("rhythm", 3600)
-        self.archive_status = cfg.get("archive_status", "Replied")
-        self.archive_to = cfg.get("archive_to", "Archived")
+class Agent(BaseAgent):
+    name = "archivist"
+    default_rhythm = 3600
 
-        # Загружаем состояние
-        self.state_path = os.path.join(base, "state.json")
-        if os.path.exists(self.state_path):
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                self.state = json.load(f)
-        else:
-            self.state = {"last_timestamp": 0}
+    def tick(self):
+        source = self.config.get("archive_status", "Replied")
+        target = self.config.get("archive_to", "Archived")
 
-    def save_state(self):
-        with open(self.state_path, "w", encoding="utf-8") as f:
-            json.dump(self.state, f, indent=4)
-
-    def run(self):
-        print(f"[Archivist] Ищу задачи со статусом '{self.archive_status}'...")
-
-        items = get_items_by_status(self.archive_status)
-
+        items = get_items_by_status(source)
         if not items:
-            print("[Archivist] Нет задач для архивации.")
+            self.log.debug("Нет задач со статусом '%s'.", source)
             return
 
-        print(f"[Archivist] Найдено задач: {len(items)}")
-
+        self.log.info("К архивации: %s", len(items))
+        archived = 0
         for item in items:
-            print(f"[Archivist] Архивирую UID={item['uid']}")
-
-            archive_item(
+            ok = archive_item(
                 item_id=item["id"],
-                new_status=self.archive_to,
-                archived_at=datetime.now(timezone.utc).isoformat()
+                new_status=target,
+                archived_at=datetime.now(timezone.utc).isoformat(),
             )
+            if ok is not None:
+                archived += 1
 
+        self.state["last_timestamp"] = datetime.now(timezone.utc).isoformat()
+        self.state["last_archived_count"] = archived
         self.save_state()
-        print("[Archivist] Архивация завершена.")
+        self.log.info("Архивировано: %s/%s", archived, len(items))
