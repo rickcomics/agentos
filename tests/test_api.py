@@ -27,12 +27,28 @@ def test_status_ok_with_key():
 
 def test_submit_lead_validation():
     client = get_client()
+    from api import deps
+    deps._buckets.clear()  # не зависим от rate-limit окна других тестов
     r = client.post("/data/submit", json={"email": "x", "message": "hi"},
                     headers={"Authorization": "Bearer dev-key"})
     assert r.status_code in (422, 400)  # pydantic min_length
 
 
+def test_rate_limit_blocks_burst():
+    from api import deps
+    deps._buckets.clear()
+    client = get_client()
+    headers = {"Authorization": "Bearer dev-key"}
+    first = client.get("/status/", headers=headers)
+    second = client.get("/status/", headers=headers)
+    assert first.status_code == 200
+    assert second.status_code == 429
+    deps._buckets.clear()
+
+
 def test_unknown_route_404():
     client = get_client()
+    from api import deps
+    deps._buckets.clear()
     r = client.get("/nope", headers={"Authorization": "Bearer dev-key"})
     assert r.status_code == 404
